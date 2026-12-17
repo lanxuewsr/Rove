@@ -47,7 +47,7 @@ use hbb_common::{
     bail,
     config::{
         self, use_ws, Config, LocalConfig, PeerConfig, PeerInfoSerde, Resolution,
-        CONNECT_TIMEOUT, READ_TIMEOUT, RELAY_PORT, RENDEZVOUS_PORT, RENDEZVOUS_SERVERS,
+        CONNECT_TIMEOUT, READ_TIMEOUT, RELAY_PORT, RENDEZVOUS_PORT,
     },
     futures::future::{select_ok, BoxFuture, FutureExt},
     get_version_number, log,
@@ -453,6 +453,9 @@ impl Client {
         }
         // Allow connect to {domain}:{port}
         if hbb_common::is_domain_port_str(peer) {
+            if config::endpoints::id(peer).is_none() {
+                bail!("Failed to connect to rendezvous server");
+            }
             return Ok((
                 (
                     connect_tcp_local(peer, None, CONNECT_TIMEOUT).await?,
@@ -466,28 +469,14 @@ impl Client {
             ));
         }
 
-        let other_server = interface.get_lch().read().unwrap().other_server.clone();
-        let (peer, other_server, key, token) = if let Some((a, b, c)) = other_server.as_ref() {
-            (a.as_ref(), b.as_ref(), c.as_ref(), "")
-        } else {
-            (peer, "", key, token)
-        };
-        let (rendezvous_server, servers, contained) = if other_server.is_empty() {
-            crate::get_rendezvous_server(1_000).await
-        } else {
-            if other_server == PUBLIC_SERVER {
-                (
-                    check_port(RENDEZVOUS_SERVERS[0], RENDEZVOUS_PORT),
-                    RENDEZVOUS_SERVERS[1..]
-                        .iter()
-                        .map(|x| x.to_string())
-                        .collect(),
-                    true,
-                )
-            } else {
-                (check_port(other_server, RENDEZVOUS_PORT), Vec::new(), true)
-            }
-        };
+        // An ID suffix must never override the local server or its trust key.
+        if interface.get_lch().read().unwrap().other_server.is_some() {
+            bail!("Failed to connect to rendezvous server");
+        }
+        let rendezvous_server = crate::get_rendezvous_server().await;
+        if rendezvous_server.is_empty() {
+            bail!("Failed to connect to rendezvous server");
+        }
 
         // Same relay gate as the v6 socket below: under any forced relay the v6 punch cannot
         // be used, so probing v6 reachability is wasted work on every such connection.
@@ -551,8 +540,6 @@ impl Client {
             ipv6,
             webrtc_offerer,
             rendezvous_server.clone(),
-            servers.clone(),
-            contained,
         );
         // The fallback request exists only to carry a TCP punch, so it is pointless once TCP
         // punch is off — it would reach `connect()` with nothing to try and just open a second
@@ -579,8 +566,6 @@ impl Client {
             None,
             None,
             rendezvous_server,
-            servers,
-            contained,
         )
         .boxed();
         if has_webrtc_offerer {
@@ -804,9 +789,7 @@ impl Client {
         stop_udp_tx: Option<oneshot::Sender<()>>,
         mut ipv6: Option<(Arc<UdpSocket>, bytes::Bytes)>,
         webrtc_offerer: Option<WebRTCStream>,
-        mut rendezvous_server: String,
-        servers: Vec<String>,
-        contained: bool,
+        rendezvous_server: String,
     ) -> ResultType<(
         (
             Stream,
@@ -823,26 +806,10 @@ impl Client {
         // into_inner() once the stream is adopted into a connection attempt.
         let mut webrtc_offerer = webrtc_offerer.map(OffererGuard::new);
         let mut start = Instant::now();
-        let mut socket = connect_tcp(&*rendezvous_server, CONNECT_TIMEOUT).await;
-        debug_assert!(!servers.contains(&rendezvous_server));
+        let mut socket = connect_tcp(&*rendezvous_server, CONNECT_TIMEOUT)
+            .await
+            .with_context(|| "Failed to connect to rendezvous server")?;
         let rtt = start.elapsed();
-        log::debug!("TCP connection establishment time used: {:?}", rtt);
-        if socket.is_err() && !servers.is_empty() {
-            log::info!("try the other servers: {:?}", servers);
-            for server in servers {
-                let server = check_port(server, RENDEZVOUS_PORT);
-                socket = connect_tcp(&*server, CONNECT_TIMEOUT).await;
-                if socket.is_ok() {
-                    rendezvous_server = server;
-                    break;
-                }
-            }
-            crate::refresh_rendezvous_server();
-        } else if !contained {
-            crate::refresh_rendezvous_server();
-        }
-        log::info!("rendezvous server: {}", rendezvous_server);
-        let mut socket = socket?;
         let mut my_addr = socket.local_addr();
         let mut signed_id_pk = Vec::new();
         let mut relay_server = "".to_owned();
@@ -1025,7 +992,7 @@ impl Client {
                             peer_nat_type = ph.nat_type();
                             is_local = ph.is_local();
                             signed_id_pk = ph.pk.into();
-                            relay_server = ph.relay_server;
+                            relay_server = Config::get_relay_server().unwrap_or_default();
                             peer_addr = AddrMangle::decode(&ph.socket_addr);
                             feedback = ph.feedback;
                             webrtc_sdp_answer = ph.webrtc_sdp_answer;
@@ -1050,7 +1017,9 @@ impl Client {
                             break 'punch_attempts;
                         }
                     }
-                    Some(rendezvous_message::Union::RelayResponse(rr)) => {
+                    Some(rendezvous_message::Union::RelayResponse(mut rr)) => {
+                        rr.relay_server = Config::get_relay_server()
+                            .context("Failed to connect to relay server")?;
                         log::info!(
                             "relay requested from peer, time used: {:?}, relay_server: {}",
                             start.elapsed(),
@@ -1658,11 +1627,7 @@ impl Client {
         key: &str,
         conn: &mut Stream,
     ) -> ResultType<Option<Vec<u8>>> {
-        let rs_pk = get_rs_pk(if key.is_empty() {
-            config::RS_PUB_KEY
-        } else {
-            key
-        });
+        let rs_pk = get_rs_pk(key);
         // A WebRTC channel is peer-authenticated only once its DTLS fingerprint is bound to the
         // verified peer identity below. Once a trusted identity IS established, every binding
         // failure fails closed: any peer able to answer WebRTC also signs its fingerprint, so a
@@ -1862,7 +1827,9 @@ impl Client {
     ) -> ResultType<Stream> {
         crate::common::check_relay_uuid(&uuid)?;
         // The proxy's address family does not constrain the relay target.
-        let relay_server = check_port(relay_server, RELAY_PORT);
+        if Config::get_relay_server().as_ref() != Some(&relay_server) {
+            bail!("Failed to connect to relay server");
+        }
         let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws(&relay_server));
         let mut conn = connect_tcp(
             ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy),
@@ -2925,7 +2892,7 @@ impl LoginConfigHandler {
             let server = server_key.next().unwrap_or_default();
             let args = server_key.next().unwrap_or_default();
             let key = if server == PUBLIC_SERVER {
-                config::RS_PUB_KEY.to_owned()
+                String::new()
             } else {
                 let mut args_map: HashMap<String, &str> = HashMap::new();
                 for arg in args.split('&') {
@@ -5394,8 +5361,7 @@ pub mod peer_online {
     }
 
     async fn create_online_stream() -> ResultType<Stream> {
-        let (rendezvous_server, _servers, _contained) =
-            crate::get_rendezvous_server(READ_TIMEOUT).await;
+        let rendezvous_server = crate::get_rendezvous_server().await;
         let tmp: Vec<&str> = rendezvous_server.split(":").collect();
         if tmp.len() != 2 {
             bail!("Invalid server address: {}", rendezvous_server);

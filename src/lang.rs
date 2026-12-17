@@ -208,6 +208,21 @@ pub fn translate_locale(name: String, locale: &str) -> String {
         locale,
         cjk_ui_unavailable(),
     );
+    let zh = lang.starts_with("zh");
+    if matches!(name.as_str(), "id_input_tip" | "web_id_input_tip") {
+        return if zh {
+            "请先在网络设置中填写自建 ID 服务器，再输入对方 ID。可在 ID 后加 /r 强制使用中继。".into()
+        } else {
+            "Set your ID server in Network settings, then enter the remote ID. Append /r to force relay.".into()
+        };
+    }
+    if name == "not_ready_status" {
+        return if zh {
+            "连接失败，请检查自建 ID 服务器设置和网络。".into()
+        } else {
+            "Connection failed. Check your ID server settings and network.".into()
+        };
+    }
     let m = match lang.as_str() {
         "fr" => fr::T.deref(),
         "zh-cn" => cn::T.deref(),
@@ -271,34 +286,13 @@ pub fn translate_locale(name: String, locale: &str) -> String {
         if let Some(value) = placeholder_value.as_ref() {
             s = s.replace("{}", &value);
         }
-        if !crate::is_rustdesk() {
-            if s.contains("RustDesk")
-                && !name.starts_with("upgrade_rustdesk_server_pro")
-                && name != "powered_by_me"
-            {
-                let app_name = crate::get_app_name();
-                if !app_name.contains("RustDesk") {
-                    s = s.replace("RustDesk", &app_name);
-                } else {
-                    // https://github.com/rustdesk/rustdesk-server-pro/issues/845
-                    // If app_name contains "RustDesk" (e.g., "RustDesk-Admin"), we need to avoid
-                    // replacing "RustDesk" within the already-substituted app_name, which would
-                    // cause duplication like "RustDesk-Admin" -> "RustDesk-Admin-Admin".
-                    //
-                    // app_name only contains alphanumeric and hyphen.
-                    const PLACEHOLDER: &str = "#A-P-P-N-A-M-E#";
-                    if !s.contains(PLACEHOLDER) {
-                        s = s.replace(&app_name, PLACEHOLDER);
-                        s = s.replace("RustDesk", &app_name);
-                        s = s.replace(PLACEHOLDER, &app_name);
-                    } else {
-                        // It's very unlikely to reach here.
-                        // Skip replacement to avoid incorrect result.
-                    }
-                }
-            }
+        if s.starts_with("https://rustdesk.com/") {
+            return "https://github.com/lanxuewsr/Rove".to_owned();
         }
-        s
+        lazy_static::lazy_static! {
+            static ref BRAND: Regex = Regex::new("(?i)rustdesk").unwrap();
+        }
+        BRAND.replace_all(&s, "Rove").into_owned()
     };
     if let Some(v) = m.get(&name as &str) {
         if !v.is_empty() {

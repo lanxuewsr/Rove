@@ -15,3 +15,8 @@
 手动运行 Actions 中的 Build Rove，下载 Windows x64 和 Android arm64 构件。Windows 版未经代码签名，Android 版使用构建机临时调试签名。再次构建的 APK 可能无法覆盖安装。
 
 上游客户端基线为 `0ecb288fd10273fc3e5d789ad8cfe6af181aec13`。为使自建服务器策略随仓库一起构建，`libs/hbb_common` 取自 [上游对应版本](https://github.com/rustdesk/hbb_common/tree/4aa4ed26519b15ede45ca3fa5b955c687b4cd3ae)，在本仓库内维护。
+
+<a id="privacy"></a>
+## 隐私说明
+
+Rove 由用户配置服务器。注册时会将设备标识和网络信息发送到指定服务器。中继模式下会由所配置的中继转发连接。请核对服务器地址、公钥和访问权限，仅使用自己信任的服务。启用额外的代理、WebRTC 或其他联网功能时，这些功能还可能访问相应的第三方服务。

@@ -1257,6 +1257,10 @@ impl Connection<'_> {
                     }
                 }
                 _ = second_timer.tick() => {
+                    if Config::get_rendezvous_server().is_empty() {
+                        conn.on_close("ID server is not configured", true).await;
+                        break;
+                    }
                     #[cfg(windows)]
                     conn.portable_check();
                     #[cfg(windows)]

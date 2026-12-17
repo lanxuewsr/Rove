@@ -15,7 +15,7 @@ use hbb_common::{
     allow_err,
     anyhow::Context,
     bail,
-    config::{Config, CONNECT_TIMEOUT, RELAY_PORT},
+    config::{Config, CONNECT_TIMEOUT},
     log,
     protobuf::{Enum, Message as _},
     rendezvous_proto::*,
@@ -218,6 +218,9 @@ pub async fn create_tcp_connection(
     secure: bool,
     meta: ConnectionMeta,
 ) -> ResultType<()> {
+    if Config::get_rendezvous_server().is_empty() {
+        bail!("ID server is not configured");
+    }
     let mut stream = stream;
     // The address the connection layer keys on, whitelist and admission alike.
     let addr = hbb_common::try_into_v4(addr);
@@ -406,7 +409,9 @@ async fn create_relay_connection_(
     meta: ConnectionMeta,
 ) -> ResultType<()> {
     // The proxy's address family does not constrain the relay target.
-    let relay_server = crate::check_port(relay_server, RELAY_PORT);
+    if Config::get_relay_server().as_ref() != Some(&relay_server) {
+        bail!("Relay configuration changed");
+    }
     let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws(&relay_server));
     let mut stream = socket_client::connect_tcp(
         socket_client::ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy),
